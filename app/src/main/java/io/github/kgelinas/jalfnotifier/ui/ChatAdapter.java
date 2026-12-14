@@ -69,6 +69,7 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         public boolean isUnread;
         public int unreadCount;
         public boolean isOnline;
+        public String lastConnection;
         public String conversationLink;
         public String otherUserId;
         public String sexIconUrl;

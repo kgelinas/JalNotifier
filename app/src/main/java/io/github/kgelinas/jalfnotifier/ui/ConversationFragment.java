@@ -407,6 +407,20 @@ public class ConversationFragment extends Fragment {
         }
     }
 
+    private static final long LIVE_POLL_INTERVAL_MS = 8_000L;
+    private final Runnable liveRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFragmentSafe() || !isResumed()) {
+                return;
+            }
+            if (!isLoading && conversationLink != null && !conversationLink.isEmpty()) {
+                fetchMessages(null, true);
+            }
+            mainHandler.postDelayed(this, LIVE_POLL_INTERVAL_MS);
+        }
+    };
+
     private final BroadcastReceiver sseReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -425,33 +439,44 @@ public class ConversationFragment extends Fragment {
                             link = msg.optString("conversation_link", "");
                         }
                     }
-                    if (link.isEmpty() && d.has("source")) {
-                        JSONObject source = d.optJSONObject("source");
-                        if (source != null && source.has("user_link") && otherUserId != null) {
-                            String uLink = source.getString("user_link");
-                            if (uLink.contains(otherUserId))
-                                link = conversationLink;
+                    if (link.isEmpty() && d.has("conversation")) {
+                        JSONObject convo = d.optJSONObject("conversation");
+                        if (convo != null) {
+                            link = convo.optString("conversation_link", "");
                         }
                     }
+                    String sourceUserId = "";
+                    if (d.has("source")) {
+                        JSONObject source = d.optJSONObject("source");
+                        if (source != null) {
+                            String uLink = source.optString("user_link", "");
+                            sourceUserId = StringUtils.extractUserIdFromLink(uLink);
+                            if (link.isEmpty() && otherUserId != null && uLink.contains(otherUserId)) {
+                                link = conversationLink;
+                            }
+                        }
+                    }
+                    boolean isFromSelf = myUserId != null && !myUserId.isEmpty() && myUserId.equals(sourceUserId);
                     AppLogger.log(TAG, "SSE Received event: " + type + ", data contains link: " + link);
 
                     // convo_all_unread_messages_count_changed carries no conversation_link,
                     // so it must be handled outside the isSameConversation guard.
                     if ("convo_all_unread_messages_count_changed".equals(type)) {
-                        fetchMessages(null);
+                        fetchMessages(null, true);
                         sendReadReceipt();
                     } else if (link != null && isSameConversation(link, conversationLink)) {
                         AppLogger.log(TAG, "SSE event matched current conversation: " + type);
                         if ("convo_typing".equals(type)) {
-                            showTypingIndicator();
+                            if (!isFromSelf) {
+                                showTypingIndicator();
+                            }
                         } else if ("convo_read_until".equals(type)) {
                             String readUntil = d.optString("read_until", "");
                             if (!readUntil.isEmpty()) {
                                 updateReadReceipts(readUntil);
                             }
-                        } else if ("convo_new".equals(type) || "convo_new_message".equals(type)
-                                || "message".equals(type)) {
-                            fetchMessages(null);
+                        } else if (type.startsWith("convo_") || "message".equals(type)) {
+                            fetchMessages(null, true);
                             sendReadReceipt();
                         }
                     }
@@ -491,6 +516,11 @@ public class ConversationFragment extends Fragment {
             requireContext().registerReceiver(sseReceiver, filter);
         }
         sendReadReceipt();
+        if (!messageList.isEmpty() && !isLoading && conversationLink != null && !conversationLink.isEmpty()) {
+            fetchMessages(null, true);
+        }
+        mainHandler.removeCallbacks(liveRefreshRunnable);
+        mainHandler.postDelayed(liveRefreshRunnable, LIVE_POLL_INTERVAL_MS);
     }
 
     @Override
@@ -498,6 +528,7 @@ public class ConversationFragment extends Fragment {
         super.onPause();
         requireContext().unregisterReceiver(sseReceiver);
         mainHandler.removeCallbacks(clearTypingRunnable);
+        mainHandler.removeCallbacks(liveRefreshRunnable);
     }
 
     @Override
@@ -602,10 +633,16 @@ public class ConversationFragment extends Fragment {
     }
 
     private void fetchMessages(String beforeTimestamp) {
+        fetchMessages(beforeTimestamp, false);
+    }
+
+    private void fetchMessages(String beforeTimestamp, boolean silent) {
         if (conversationLink == null || conversationLink.isEmpty())
             return;
+        if (silent && isLoading)
+            return;
         isLoading = true;
-        if (beforeTimestamp == null)
+        if (beforeTimestamp == null && !silent)
             swipeRefresh.setRefreshing(true);
 
         String url = getAbsoluteUrl(conversationLink);
@@ -636,8 +673,10 @@ public class ConversationFragment extends Fragment {
                 mainHandler.post(() -> {
                     if (!isFragmentSafe()) return;
                     isLoading = false;
-                    swipeRefresh.setRefreshing(false);
-                    Toast.makeText(context(), R.string.error_network, Toast.LENGTH_SHORT).show();
+                    if (!silent) {
+                        swipeRefresh.setRefreshing(false);
+                        Toast.makeText(context(), R.string.error_network, Toast.LENGTH_SHORT).show();
+                    }
 
                 });
             }
@@ -647,7 +686,9 @@ public class ConversationFragment extends Fragment {
                 mainHandler.post(() -> {
                     if (!isFragmentSafe()) return;
                     isLoading = false;
-                    swipeRefresh.setRefreshing(false);
+                    if (!silent) {
+                        swipeRefresh.setRefreshing(false);
+                    }
                 });
                 try (Response r = response) {
                     if (r.isSuccessful() && r.body() != null) {
@@ -783,7 +824,45 @@ public class ConversationFragment extends Fragment {
                         });
 
                         mainHandler.post(() -> {
+                            if (!isFragmentSafe()) return;
                             if (beforeTimestamp == null) {
+                                boolean wasNearBottom = true;
+                                if (!messageList.isEmpty() && recyclerMessages.getLayoutManager() instanceof LinearLayoutManager) {
+                                    int lastVisible = ((LinearLayoutManager) recyclerMessages.getLayoutManager())
+                                            .findLastVisibleItemPosition();
+                                    wasNearBottom = lastVisible >= messageList.size() - 3;
+                                }
+
+                                String prevLastKey = null;
+                                int prevReadCount = 0;
+                                int prevNonPendingCount = 0;
+                                for (MessageAdapter.MessageItem existing : messageList) {
+                                    if (!existing.isPending) {
+                                        prevNonPendingCount++;
+                                        if (existing.isRead) prevReadCount++;
+                                        prevLastKey = (existing.messageLink != null && !existing.messageLink.isEmpty())
+                                                ? existing.messageLink
+                                                : existing.postedIso8601;
+                                    }
+                                }
+                                String newLastKey = null;
+                                int newReadCount = 0;
+                                for (MessageAdapter.MessageItem ni : newItems) {
+                                    if (ni.isRead) newReadCount++;
+                                    newLastKey = (ni.messageLink != null && !ni.messageLink.isEmpty())
+                                            ? ni.messageLink
+                                            : ni.postedIso8601;
+                                }
+
+                                boolean hasNewMessages = (newItems.size() != prevNonPendingCount)
+                                        || !java.util.Objects.equals(prevLastKey, newLastKey);
+                                boolean readStateChanged = newReadCount != prevReadCount;
+
+                                if (silent && !hasNewMessages && !readStateChanged) {
+                                    return;
+                                }
+
+                                boolean wasEmpty = messageList.isEmpty();
                                 messageList.clear();
                                 messageList.addAll(newItems);
                                 injectPendingMessageIfAny();
@@ -791,10 +870,12 @@ public class ConversationFragment extends Fragment {
                                     oldestMessageTimestamp = newItems.get(0).postedIso8601;
                                 }
                                 messageAdapter.notifyDataSetChanged();
-                                if (!messageList.isEmpty()) {
+                                if (!messageList.isEmpty() && (!silent || wasEmpty || (hasNewMessages && wasNearBottom))) {
                                     recyclerMessages.scrollToPosition(messageList.size() - 1);
                                 }
-                                sendReadReceipt();
+                                if (!silent || hasNewMessages) {
+                                    sendReadReceipt();
+                                }
                             } else if (!newItems.isEmpty()) {
                                 messageList.addAll(0, newItems);
                                 oldestMessageTimestamp = newItems.get(0).postedIso8601;

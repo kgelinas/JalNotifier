@@ -159,6 +159,9 @@ public class MainActivity extends AppCompatActivity {
     private static final int FILTER_STATUS_RECEIVED = 3;
     private static final int FILTER_STATUS_DELIVERED = 4;
     private int filterStatusChats = FILTER_STATUS_ALL;
+    private int filterLastLoginChats = FilterUtils.FILTER_LAST_LOGIN_ALL;
+    private final Set<String> inFlightChatProfileFetches = Collections.synchronizedSet(new HashSet<>());
+    private final Runnable chatFilterDebounceRunnable = this::applyChatsFilter;
     private boolean filterOnlineFavorites = false;
     private boolean filterOnlineEvents = false;
     public static final int FILTER_EVENTS_DIRECTION_ALL = 0;
@@ -208,6 +211,9 @@ public class MainActivity extends AppCompatActivity {
     private String myUserId = "";
     private boolean isLoadingMore = false;
     private int loadingAllTab = -1;
+    private final Set<Integer> loadAllActiveTabs = new HashSet<>();
+    private String pendingScrollAnchorLink = null;
+    private int pendingScrollAnchorOffset = 0;
     private boolean isUserScrolling = false;
 
     private String myAvatarUrl = "";
@@ -276,8 +282,13 @@ public class MainActivity extends AppCompatActivity {
                     if (data != null) {
                         try {
                             org.json.JSONObject json = new org.json.JSONObject(data);
+                            org.json.JSONObject source = json.optJSONObject("source");
+                            String sourceUserId = source != null
+                                    ? StringUtils.extractUserIdFromLink(source.optString("user_link", ""))
+                                    : "";
+                            boolean isFromSelf = myUserId != null && !myUserId.isEmpty() && myUserId.equals(sourceUserId);
                             String convLink = json.optString("conversation_link", "");
-                            if (!convLink.isEmpty()) {
+                            if (!isFromSelf && !convLink.isEmpty()) {
                                 setConversationTyping(convLink);
                             }
                         } catch (Exception ignored) {}
@@ -575,6 +586,7 @@ public class MainActivity extends AppCompatActivity {
         filterOnlineEvents = prefs.getBoolean("filter_online_events", false);
         filterEventsDirection = prefs.getInt("filter_events_direction", FILTER_EVENTS_DIRECTION_ALL);
         filterStatusChats = prefs.getInt("filter_status_chats", FILTER_STATUS_ALL);
+        filterLastLoginChats = prefs.getInt("filter_last_login_chats", FilterUtils.FILTER_LAST_LOGIN_ALL);
         contactTypeFilter = prefs.getString("filter_contact_type", null);
 
         Set<String> savedSexChats = prefs.getStringSet("filter_sexes_chats", null);
@@ -733,7 +745,12 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onTabSelected(com.google.android.material.tabs.TabLayout.Tab tab) {
                 currentChatTab = tab.getPosition();
+                pendingScrollAnchorLink = null;
+                pendingScrollAnchorOffset = 0;
                 applyFilter("chats");
+                if (filterLastLoginChats != FilterUtils.FILTER_LAST_LOGIN_ALL) {
+                    enrichChatLastConnectionsForCurrentTab();
+                }
 
                 boolean needsFetch = false;
                 if (currentChatTab == TAB_ACTIVE && allActiveItems.isEmpty())
@@ -797,6 +814,7 @@ public class MainActivity extends AppCompatActivity {
             if (!isLoadingMore) {
                 isLoadingMore = true;
                 loadingAllTab = currentChatTab;
+                loadAllActiveTabs.add(currentChatTab);
                 if (currentChatTab == TAB_NEW)
                     fetchNewConversations(offsetNew, false);
                 else if (currentChatTab == TAB_ARCHIVED)
@@ -1552,10 +1570,23 @@ public class MainActivity extends AppCompatActivity {
                                 }
                             }
 
-                            // Render initial REST + cached contacts immediately so the user can interact right away
+                            // Render initial REST + cached contacts immediately so the user can interact right away.
+                            // Preserve existing bookmark-only contacts during the refresh so they don't disappear
+                            // while /ct/online/11 is still loading in parallel.
                             synchronized (allFavoriteItems) {
+                                List<FavoriteAdapter.FavoriteItem> preservedBookmarks = new ArrayList<>();
+                                Set<String> finalIds = new HashSet<>();
+                                for (FavoriteAdapter.FavoriteItem f : finalFavs) {
+                                    if (f.otherUserId != null) finalIds.add(f.otherUserId);
+                                }
+                                for (FavoriteAdapter.FavoriteItem prev : allFavoriteItems) {
+                                    if (prev.isBookmarked && prev.otherUserId != null && !finalIds.contains(prev.otherUserId)) {
+                                        preservedBookmarks.add(prev);
+                                    }
+                                }
                                 allFavoriteItems.clear();
                                 allFavoriteItems.addAll(finalFavs);
+                                allFavoriteItems.addAll(preservedBookmarks);
                             }
                             flushContactsFilterUpdate();
 
@@ -1563,12 +1594,26 @@ public class MainActivity extends AppCompatActivity {
                             final java.util.concurrent.atomic.AtomicInteger remainingTasks =
                                     new java.util.concurrent.atomic.AtomicInteger(2);
                             Runnable onSourceDone = () -> {
+                                boolean allDone = remainingTasks.decrementAndGet() == 0;
                                 synchronized (allFavoriteItems) {
+                                    List<FavoriteAdapter.FavoriteItem> preservedBookmarks = new ArrayList<>();
+                                    if (!allDone) {
+                                        Set<String> finalIds = new HashSet<>();
+                                        for (FavoriteAdapter.FavoriteItem f : finalFavs) {
+                                            if (f.otherUserId != null) finalIds.add(f.otherUserId);
+                                        }
+                                        for (FavoriteAdapter.FavoriteItem prev : allFavoriteItems) {
+                                            if (prev.isBookmarked && prev.otherUserId != null && !finalIds.contains(prev.otherUserId)) {
+                                                preservedBookmarks.add(prev);
+                                            }
+                                        }
+                                    }
                                     allFavoriteItems.clear();
                                     allFavoriteItems.addAll(finalFavs);
+                                    allFavoriteItems.addAll(preservedBookmarks);
                                 }
                                 scheduleContactsFilterUpdate();
-                                if (remainingTasks.decrementAndGet() == 0) {
+                                if (allDone) {
                                     persistContactsCacheLinks(finalFavs);
                                     flushContactsFilterUpdate();
                                 }
@@ -1661,7 +1706,9 @@ public class MainActivity extends AppCompatActivity {
                             }
                             boolean isStale = ProfileCacheManager.getInstance().isProfileStale(existing.otherUserId)
                                     || ProfileCacheManager.getInstance().isStatusStale(existing.otherUserId);
-                            if (cached == null || isStale || existing.lastConnection == null || existing.lastConnection.isEmpty()) {
+                            boolean missingName = existing.name == null || existing.name.trim().isEmpty();
+                            if (cached == null || isStale || missingName
+                                    || existing.lastConnection == null || existing.lastConnection.isEmpty()) {
                                 fetchUserProfileForFavorite(existing, fullCookie, existing.otherUserId);
                             }
                         }
@@ -1775,7 +1822,9 @@ public class MainActivity extends AppCompatActivity {
                             }
                             boolean isStale = ProfileCacheManager.getInstance().isProfileStale(existing.otherUserId)
                                     || ProfileCacheManager.getInstance().isStatusStale(existing.otherUserId);
-                            if (cached == null || isStale || existing.lastConnection == null || existing.lastConnection.isEmpty()) {
+                            boolean missingName = existing.name == null || existing.name.trim().isEmpty();
+                            if (cached == null || isStale || missingName
+                                    || existing.lastConnection == null || existing.lastConnection.isEmpty()) {
                                 fetchUserProfileForFavorite(existing, fullCookie, existing.otherUserId);
                             }
                         }
@@ -1889,7 +1938,7 @@ public class MainActivity extends AppCompatActivity {
         String fullCookie = secure.getString(ApiConstants.KEY_FULL_COOKIE, "");
         String suid = secure.getString(ApiConstants.KEY_SUID, "");
 
-        int count = (offset == 0 || loadingAllTab == TAB_NEW) ? 50 : 25;
+        int count = (offset == 0 || loadingAllTab == TAB_NEW || loadAllActiveTabs.contains(TAB_NEW)) ? 50 : 25;
         Request reqNew = new Request.Builder()
                 .url(ApiConstants.BASE_URL + "/rest/users/" + myUserId + "/conversations/new?offset=" + offset
                         + "&count=" + count)
@@ -1972,11 +2021,11 @@ public class MainActivity extends AppCompatActivity {
                                 applyFilter("chats");
                                 updateUnreadCounts();
 
-                                if (loadingAllTab == TAB_NEW) {
+                                if (loadingAllTab == TAB_NEW || loadAllActiveTabs.contains(TAB_NEW)) {
                                     if (hasMore) {
                                         isLoadingMore = true;
                                         fetchNewConversations(offsetNew, false);
-                                    } else {
+                                    } else if (loadingAllTab == TAB_NEW) {
                                         loadingAllTab = -1;
                                     }
                                 }
@@ -1998,7 +2047,7 @@ public class MainActivity extends AppCompatActivity {
         String fullCookie = secure.getString(ApiConstants.KEY_FULL_COOKIE, "");
         String suid = secure.getString(ApiConstants.KEY_SUID, "");
 
-        int count = (offset == 0 || loadingAllTab == TAB_ACTIVE) ? 50 : 25;
+        int count = (offset == 0 || loadingAllTab == TAB_ACTIVE || loadAllActiveTabs.contains(TAB_ACTIVE)) ? 50 : 25;
         Request reqActive = new Request.Builder()
                 .url(ApiConstants.BASE_URL + "/rest/users/" + myUserId + "/conversations/active?offset=" + offset
                         + "&count=" + count)
@@ -2079,11 +2128,11 @@ public class MainActivity extends AppCompatActivity {
                                 applyFilter("chats");
                                 updateUnreadCounts();
 
-                                if (loadingAllTab == TAB_ACTIVE) {
+                                if (loadingAllTab == TAB_ACTIVE || loadAllActiveTabs.contains(TAB_ACTIVE)) {
                                     if (hasMore) {
                                         isLoadingMore = true;
                                         fetchActiveConversations(offsetActive, false);
-                                    } else {
+                                    } else if (loadingAllTab == TAB_ACTIVE) {
                                         loadingAllTab = -1;
                                     }
                                 }
@@ -2105,7 +2154,7 @@ public class MainActivity extends AppCompatActivity {
         String fullCookie = secure.getString(ApiConstants.KEY_FULL_COOKIE, "");
         String suid = secure.getString(ApiConstants.KEY_SUID, "");
 
-        int count = (offset == 0 || loadingAllTab == TAB_ARCHIVED) ? 50 : 25;
+        int count = (offset == 0 || loadingAllTab == TAB_ARCHIVED || loadAllActiveTabs.contains(TAB_ARCHIVED)) ? 50 : 25;
         Request req = new Request.Builder()
                 .url(ApiConstants.BASE_URL + "/rest/users/" + myUserId + "/conversations/archived?offset=" + offset
                         + "&count=" + count)
@@ -2187,11 +2236,11 @@ public class MainActivity extends AppCompatActivity {
                                 applyFilter("chats");
                                 updateUnreadCounts();
 
-                                if (loadingAllTab == TAB_ARCHIVED) {
+                                if (loadingAllTab == TAB_ARCHIVED || loadAllActiveTabs.contains(TAB_ARCHIVED)) {
                                     if (hasMore) {
                                         isLoadingMore = true;
                                         fetchArchivedConversations(offsetArchived, false);
-                                    } else {
+                                    } else if (loadingAllTab == TAB_ARCHIVED) {
                                         loadingAllTab = -1;
                                     }
                                 }
@@ -2213,7 +2262,7 @@ public class MainActivity extends AppCompatActivity {
         String fullCookie = secure.getString(ApiConstants.KEY_FULL_COOKIE, "");
         String suid = secure.getString(ApiConstants.KEY_SUID, "");
 
-        int count = (offset == 0 || loadingAllTab == TAB_FLIRTS) ? 50 : 25;
+        int count = (offset == 0 || loadingAllTab == TAB_FLIRTS || loadAllActiveTabs.contains(TAB_FLIRTS)) ? 50 : 25;
         Request req = new Request.Builder()
                 .url(ApiConstants.BASE_URL + "/rest/users/" + myUserId + "/conversations/flirts?offset=" + offset
                         + "&count=" + count)
@@ -2294,11 +2343,11 @@ public class MainActivity extends AppCompatActivity {
                                 applyFilter("chats");
                                 updateUnreadCounts();
 
-                                if (loadingAllTab == TAB_FLIRTS) {
+                                if (loadingAllTab == TAB_FLIRTS || loadAllActiveTabs.contains(TAB_FLIRTS)) {
                                     if (hasMore) {
                                         isLoadingMore = true;
                                         fetchFlirtConversations(offsetFlirts, false);
-                                    } else {
+                                    } else if (loadingAllTab == TAB_FLIRTS) {
                                         loadingAllTab = -1;
                                     }
                                 }
@@ -2359,7 +2408,10 @@ public class MainActivity extends AppCompatActivity {
                             JSONObject prevCached = ProfileCacheManager.getInstance().getProfile(otherUserId);
                             int cachedNsfwRank = (prevCached != null) ? prevCached.optInt("cached_nsfw_rank", -1) : -1;
 
-                            item.name = profile.optString("name", item.name);
+                            String fetchedName = profile.optString("name", "");
+                            if (!fetchedName.isEmpty()) {
+                                item.name = fetchedName;
+                            }
                             item.isCertified = profile.optBoolean("certified", false);
                             item.isOnfire = "1".equals(profile.optString("onfire", "0")) || profile.optBoolean("onfire", false);
                             item.lastConnection = profile.optString("last_connection", profile.optString("last_connected", ""));
@@ -2459,8 +2511,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void populateFavoriteFromCache(FavoriteAdapter.FavoriteItem item, JSONObject profile) {
-        if (item.name == null || item.name.equals("User") || item.name.equals("Someone")) {
-            item.name = profile.optString("name", item.name);
+        if (item.name == null || item.name.trim().isEmpty()
+                || item.name.equals("User") || item.name.equals("Someone")) {
+            String cachedName = profile.optString("name", "");
+            if (!cachedName.isEmpty()) {
+                item.name = cachedName;
+            }
         }
 
         item.isCertified = profile.optBoolean("certified", false);
@@ -3717,11 +3773,19 @@ public class MainActivity extends AppCompatActivity {
                 item.sexIconUrl = MetadataManager.getInstance().resolveIcon(item.sexLink);
             }
 
-            // Populate nsfwRank from profile cache if available, else trigger async fetch
+            // Populate nsfwRank and lastConnection from profile cache if available, else trigger async fetch
             if (item.otherUserId != null && !item.otherUserId.isEmpty()) {
                 JSONObject cached = ProfileCacheManager.getInstance().getProfile(item.otherUserId);
                 if (cached != null) {
                     item.nsfwRank = extractNsfwRankFromProfile(cached);
+                    item.lastConnection = cached.optString("last_connection", cached.optString("last_connected", ""));
+                    boolean needsFreshLogin = filterLastLoginChats != FilterUtils.FILTER_LAST_LOGIN_ALL
+                            && !item.isOnline
+                            && (item.lastConnection == null || item.lastConnection.isEmpty()
+                                    || ProfileCacheManager.getInstance().isStatusStale(item.otherUserId));
+                    if (needsFreshLogin) {
+                        fetchUserProfileForChat(item);
+                    }
                 } else {
                     fetchUserProfileForChat(item);
                 }
@@ -3746,47 +3810,116 @@ public class MainActivity extends AppCompatActivity {
         return 0;
     }
 
+    private void enrichChatLastConnectionsForCurrentTab() {
+        List<ChatAdapter.ChatItem> backingList;
+        if (currentChatTab == TAB_ARCHIVED)
+            backingList = allArchivedItems;
+        else if (currentChatTab == TAB_NEW)
+            backingList = allNewItems;
+        else if (currentChatTab == TAB_FLIRTS)
+            backingList = allFlirtItems;
+        else
+            backingList = allActiveItems;
+
+        for (ChatAdapter.ChatItem it : backingList) {
+            if (it.type != ChatAdapter.TYPE_CHAT || it.isOnline
+                    || it.otherUserId == null || it.otherUserId.isEmpty()) {
+                continue;
+            }
+            JSONObject cached = ProfileCacheManager.getInstance().getProfile(it.otherUserId);
+            if (cached != null && (it.lastConnection == null || it.lastConnection.isEmpty())) {
+                it.lastConnection = cached.optString("last_connection", cached.optString("last_connected", ""));
+            }
+            boolean isStale = ProfileCacheManager.getInstance().isStatusStale(it.otherUserId);
+            if (cached == null || it.lastConnection == null || it.lastConnection.isEmpty() || isStale) {
+                fetchUserProfileForChat(it);
+            }
+        }
+    }
+
+    private void updateLastConnectionAcrossChatLists(String userId, String lastConnection, int rank) {
+        if (userId == null || userId.isEmpty())
+            return;
+        List<List<ChatAdapter.ChatItem>> allLists = java.util.Arrays.asList(
+                allActiveItems, allNewItems, allArchivedItems, allFlirtItems);
+        for (List<ChatAdapter.ChatItem> list : allLists) {
+            for (ChatAdapter.ChatItem ci : list) {
+                if (ci.type == ChatAdapter.TYPE_CHAT && userId.equals(ci.otherUserId)) {
+                    if (lastConnection != null && !lastConnection.isEmpty()) {
+                        ci.lastConnection = lastConnection;
+                    }
+                    if (rank > 0) {
+                        ci.nsfwRank = rank;
+                    }
+                }
+            }
+        }
+    }
+
     private void fetchUserProfileForChat(ChatAdapter.ChatItem item) {
         SecurePrefs secure = SecurePrefs.get(this);
         String fullCookie = secure.getString(ApiConstants.KEY_FULL_COOKIE, "");
         String suid = secure.getString(ApiConstants.KEY_SUID, "");
         if (fullCookie.isEmpty() || item.otherUserId == null || item.otherUserId.isEmpty())
             return;
+        final String targetUserId = item.otherUserId;
+        if (!inFlightChatProfileFetches.add(targetUserId))
+            return;
 
         Request req = new Request.Builder()
-                .url(ApiConstants.BASE_URL + "/rest/users/" + item.otherUserId)
+                .url(ApiConstants.BASE_URL + "/rest/users/" + targetUserId)
                 .addHeader("Cookie", fullCookie)
                 .addHeader("x-csrftoken", suid)
                 .addHeader("User-Agent", ApiConstants.USER_AGENT)
                 .build();
         client.newCall(req).enqueue(new Callback() {
             @Override
-            public void onFailure(@NonNull Call call, @NonNull IOException e) {}
+            public void onFailure(@NonNull Call call, @NonNull IOException e) {
+                inFlightChatProfileFetches.remove(targetUserId);
+            }
 
             @Override
             public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                 try (Response r = response) {
                     if (r.isSuccessful() && r.body() != null) {
                         JSONObject profile = new JSONObject(NetworkUtils.responseToString(r));
-                        ProfileCacheManager.getInstance().putProfile(MainActivity.this, item.otherUserId, profile);
-                        int rank = extractNsfwRankFromProfile(profile);
-                        if (rank > 0 && rank != item.nsfwRank) {
+                        ProfileCacheManager.getInstance().putProfile(MainActivity.this, targetUserId, profile);
+                        final String lastConn = profile.optString("last_connection",
+                                profile.optString("last_connected", ""));
+                        final int rank = extractNsfwRankFromProfile(profile);
+                        final boolean rankChanged = rank > 0 && rank != item.nsfwRank;
+                        final boolean lastConnChanged = !Objects.equals(lastConn, item.lastConnection);
+                        item.lastConnection = lastConn;
+                        if (rank > 0) {
                             item.nsfwRank = rank;
+                        }
+                        if (rankChanged || lastConnChanged) {
                             runOnUiThread(() -> {
-                                if (chatAdapter != null) chatAdapter.notifyDataSetChanged();
+                                updateLastConnectionAcrossChatLists(targetUserId, lastConn, rank);
+                                if (filterLastLoginChats != FilterUtils.FILTER_LAST_LOGIN_ALL && lastConnChanged) {
+                                    chatUiHandler.removeCallbacks(chatFilterDebounceRunnable);
+                                    chatUiHandler.postDelayed(chatFilterDebounceRunnable, 150);
+                                } else if (rankChanged && chatAdapter != null) {
+                                    chatAdapter.notifyDataSetChanged();
+                                }
                             });
-                        } else if (rank == 0) {
-                            fetchPhotoRankFromAlbum(item.otherUserId, albumRank -> {
+                        }
+                        if (rank == 0) {
+                            fetchPhotoRankFromAlbum(targetUserId, albumRank -> {
                                 if (albumRank > 0 && albumRank != item.nsfwRank) {
                                     item.nsfwRank = albumRank;
                                     runOnUiThread(() -> {
+                                        updateLastConnectionAcrossChatLists(targetUserId, null, albumRank);
                                         if (chatAdapter != null) chatAdapter.notifyDataSetChanged();
                                     });
                                 }
                             });
                         }
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                } finally {
+                    inFlightChatProfileFetches.remove(targetUserId);
+                }
             }
         });
     }
@@ -3919,6 +4052,7 @@ public class MainActivity extends AppCompatActivity {
         // Chats
         Chip btnSexChats = findViewById(R.id.btn_sex_filter_chats);
         Chip btnOnlineChats = findViewById(R.id.btn_online_filter_chats);
+        Chip btnLastLoginChats = findViewById(R.id.btn_last_login_filter_chats);
         Chip btnStatusChats = findViewById(R.id.btn_status_filter_chats);
 
         if (btnSexChats != null) {
@@ -3936,6 +4070,13 @@ public class MainActivity extends AppCompatActivity {
                         .putBoolean("filter_online_chats", filterOnlineChats).apply();
                 updateFilterButtonStyle(btnOnlineChats, filterOnlineChats);
                 applyFilter("chats");
+            });
+        }
+        if (btnLastLoginChats != null) {
+            updateLastLoginFilterButtonText(btnLastLoginChats);
+            btnLastLoginChats.setOnClickListener(v -> {
+                btnLastLoginChats.setChecked(filterLastLoginChats != FilterUtils.FILTER_LAST_LOGIN_ALL);
+                showLastLoginFilterBottomSheet();
             });
         }
         if (btnStatusChats != null) {
@@ -4086,6 +4227,44 @@ public class MainActivity extends AppCompatActivity {
             } else {
                 btn.setText(R.string.filter_chats_status_delivered);
                 btn.setChecked(true);
+            }
+            applyFilter("chats");
+        });
+    }
+
+    private void updateLastLoginFilterButtonText(Chip btn) {
+        if (btn == null)
+            return;
+        if (filterLastLoginChats == FilterUtils.FILTER_LAST_LOGIN_DAY) {
+            btn.setText(R.string.filter_chats_last_login_day);
+            btn.setChecked(true);
+        } else if (filterLastLoginChats == FilterUtils.FILTER_LAST_LOGIN_WEEK) {
+            btn.setText(R.string.filter_chats_last_login_week);
+            btn.setChecked(true);
+        } else if (filterLastLoginChats == FilterUtils.FILTER_LAST_LOGIN_MONTH) {
+            btn.setText(R.string.filter_chats_last_login_month);
+            btn.setChecked(true);
+        } else {
+            btn.setText(R.string.filter_chats_last_login_all);
+            btn.setChecked(false);
+        }
+    }
+
+    private void showLastLoginFilterBottomSheet() {
+        String[] options = {
+                getString(R.string.filter_chats_last_login_opt_all),
+                getString(R.string.filter_chats_last_login_opt_day),
+                getString(R.string.filter_chats_last_login_opt_week),
+                getString(R.string.filter_chats_last_login_opt_month)
+        };
+        int currentSelection = filterLastLoginChats;
+        showOptionsBottomSheet(getString(R.string.filter_chats_last_login_title), options, currentSelection, position -> {
+            filterLastLoginChats = position;
+            getAppPrefs().getRaw().edit()
+                    .putInt("filter_last_login_chats", filterLastLoginChats).apply();
+            updateLastLoginFilterButtonText(findViewById(R.id.btn_last_login_filter_chats));
+            if (filterLastLoginChats != FilterUtils.FILTER_LAST_LOGIN_ALL) {
+                enrichChatLastConnectionsForCurrentTab();
             }
             applyFilter("chats");
         });
@@ -4356,6 +4535,7 @@ public class MainActivity extends AppCompatActivity {
 
         List<ChatAdapter.ChatItem> filtered = new ArrayList<>();
         boolean containsLoadMore = false;
+        long now = System.currentTimeMillis();
 
         for (ChatAdapter.ChatItem it : backingList) {
             if (it.type == ChatAdapter.TYPE_LOAD_MORE) {
@@ -4373,6 +4553,8 @@ public class MainActivity extends AppCompatActivity {
                     continue;
                 if (filterStatusChats == FILTER_STATUS_RECEIVED && !isChecked)
                     continue;
+                if (!FilterUtils.matchesLastLoginFilter(it.lastConnection, it.isOnline, filterLastLoginChats, now))
+                    continue;
                 if (!filterSexesChats.isEmpty() && !matchesAnySex(it.sexIconUrl, filterSexesChats))
                     continue;
                 it.isPinned = pinnedConvoLinks.contains(it.conversationLink);
@@ -4388,20 +4570,22 @@ public class MainActivity extends AppCompatActivity {
         sorted.addAll(unpinned);
 
         // Save scroll position using a stable anchor item (matched by conversationLink) to prevent jumping
-        String anchorConvoLink = null;
-        int topOffset = 0;
+        String anchorConvoLink = pendingScrollAnchorLink;
+        int topOffset = pendingScrollAnchorOffset;
         RecyclerView.LayoutManager layoutManager = recyclerChats.getLayoutManager();
-        if (layoutManager instanceof LinearLayoutManager) {
-            int lastVisible = ((LinearLayoutManager) layoutManager).findLastVisibleItemPosition();
-            for (int i = lastVisible; i >= 0; i--) {
-                if (i < chatItems.size() && chatItems.get(i).type == ChatAdapter.TYPE_CHAT) {
-                    ChatAdapter.ChatItem anchorItem = chatItems.get(i);
-                    anchorConvoLink = anchorItem.conversationLink;
-                    View anchorView = layoutManager.findViewByPosition(i);
-                    if (anchorView != null) {
-                        topOffset = anchorView.getTop() - recyclerChats.getPaddingTop();
+        if (anchorConvoLink == null && layoutManager instanceof LinearLayoutManager) {
+            int firstVisible = ((LinearLayoutManager) layoutManager).findFirstVisibleItemPosition();
+            if (firstVisible >= 0) {
+                for (int i = firstVisible; i < chatItems.size(); i++) {
+                    if (chatItems.get(i).type == ChatAdapter.TYPE_CHAT) {
+                        ChatAdapter.ChatItem anchorItem = chatItems.get(i);
+                        anchorConvoLink = anchorItem.conversationLink;
+                        View anchorView = layoutManager.findViewByPosition(i);
+                        if (anchorView != null) {
+                            topOffset = anchorView.getTop() - recyclerChats.getPaddingTop();
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -4426,6 +4610,8 @@ public class MainActivity extends AppCompatActivity {
 
         // Restore scroll position to the new index of the stable anchor item
         if (layoutManager instanceof LinearLayoutManager && newAnchorPosition != -1) {
+            pendingScrollAnchorLink = null;
+            pendingScrollAnchorOffset = 0;
             final int finalPos = newAnchorPosition;
             final int finalOffset = topOffset;
             final String finalLink = anchorConvoLink;
@@ -4446,6 +4632,13 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
             });
+        } else if (anchorConvoLink != null && containsLoadMore) {
+            // Anchor is on a later page not yet reloaded after clearExisting — remember it until that page arrives
+            pendingScrollAnchorLink = anchorConvoLink;
+            pendingScrollAnchorOffset = topOffset;
+        } else {
+            pendingScrollAnchorLink = null;
+            pendingScrollAnchorOffset = 0;
         }
     }
 
@@ -4540,112 +4733,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private long parseLastConnectionToTimestamp(String value, boolean isOnline, long now) {
-        if (isOnline) {
-            return now;
-        }
-        if (value == null || value.trim().isEmpty() || value.equalsIgnoreCase("need_vip")) {
-            return 0; // indicates "no time shown"
-        }
-
-        String str = value.trim().toLowerCase();
-
-        // Handle precise French connection states in order of modern/scraped presence
-        if (str.contains("présentement en ligne") || str.equals("membre présentement en ligne")) {
-            return now;
-        }
-        if (str.equals("ce soir")) {
-            return now - 2 * 60 * 60 * 1000L;
-        }
-        if (str.equals("cet après-midi") || str.equals("cet apres-midi")) {
-            return now - 6 * 60 * 60 * 1000L;
-        }
-        if (str.equals("ce matin")) {
-            return now - 12 * 60 * 60 * 1000L;
-        }
-        if (str.equals("cette nuit")) {
-            return now - 18 * 60 * 60 * 1000L;
-        }
-        if (str.equals("hier soir")) {
-            return now - 24 * 60 * 60 * 1000L;
-        }
-        if (str.equals("la nuit passée") || str.equals("la nuit passee")) {
-            return now - 26 * 60 * 60 * 1000L;
-        }
-        if (str.equals("hier après-midi") || str.equals("hier apres-midi")) {
-            return now - 30 * 60 * 60 * 1000L;
-        }
-        if (str.equals("hier matin")) {
-            return now - 36 * 60 * 60 * 1000L;
-        }
-
-        // Relative time like "Il y a une semaine", "Il y a un mois", etc.
-        if (str.contains("il y a")) {
-            if (str.contains("une semaine")) {
-                return now - 7 * 24 * 60 * 60 * 1000L;
-            }
-            if (str.contains("plus d'un ans") || str.contains("plus d'un an")) {
-                return now - 500 * 24 * 60 * 60 * 1000L;
-            }
-            if (str.contains("un an")) {
-                return now - 365 * 24 * 60 * 60 * 1000L;
-            }
-            if (str.contains("plus d'un mois")) {
-                return now - 45 * 24 * 60 * 60 * 1000L;
-            }
-            if (str.contains("un mois")) {
-                return now - 30 * 24 * 60 * 60 * 1000L;
-            }
-            
-            // Weekly checks (e.g. "Il y a 2 semaines")
-            if (str.contains("semaine")) {
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+").matcher(str);
-                if (m.find()) {
-                    int val = Integer.parseInt(m.group());
-                    return now - val * 7 * 24 * 60 * 60 * 1000L;
-                }
-            }
-            
-            // Monthly checks (e.g. "Il y a 2 mois")
-            if (str.contains("mois")) {
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+").matcher(str);
-                if (m.find()) {
-                    int val = Integer.parseInt(m.group());
-                    return now - val * 30 * 24 * 60 * 60 * 1000L;
-                }
-            }
-            
-            // Yearly checks (e.g. "Il y a 2 ans")
-            if (str.contains("ans") || str.contains("an")) {
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+").matcher(str);
-                if (m.find()) {
-                    int val = Integer.parseInt(m.group());
-                    return now - val * 365 * 24 * 60 * 60 * 1000L;
-                }
-            }
-        }
-        
-        // Handle common online/now terms
-        if (str.contains("en ligne") || str.contains("online") || str.contains("maintenant") || str.contains("now") || str.contains("en ce moment")) {
-            return System.currentTimeMillis();
-        }
-
-        // Handle relative time like "Il y a 5 minutes" or "5 minutes ago"
-        if (str.contains("il y a") || str.contains("ago")) {
-            // extract digits
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+").matcher(str);
-            if (m.find()) {
-                int val = Integer.parseInt(m.group());
-                if (str.contains("minute")) {
-                    return now - val * 60 * 1000L;
-                } else if (str.contains("heure") || str.contains("hour")) {
-                    return now - val * 60 * 60 * 1000L;
-                } else if (str.contains("jour") || str.contains("day")) {
-                    return now - val * 24 * 60 * 60 * 1000L;
-                }
-            }
-        }
-
-        return 0; // fallback to "no time shown"
+        return FilterUtils.parseLastConnectionToTimestamp(value, isOnline, now);
     }
 
     private boolean matchesAnySex(String sexIconUrl, java.util.Collection<String> activeLabels) {

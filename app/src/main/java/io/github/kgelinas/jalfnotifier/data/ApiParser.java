@@ -876,20 +876,36 @@ public class ApiParser {
 
     private static void parseUserCard(Element card, FavoriteAdapter.FavoriteItem item) {
         // 1. Extract UserID and Name from onclick="gotoprofile(ID, ...)"
-        Element onclickLink = card.selectFirst("a[onclick*=gotoprofile]");
-        if (onclickLink != null) {
-            String onclick = onclickLink.attr("onclick");
-            Matcher m = Pattern.compile("gotoprofile\\((\\d+)").matcher(onclick);
-            if (m.find()) {
-                item.otherUserId = m.group(1);
-                // Synthesize a canonical REST user link so this item can be stored in
-                // CACHED_BOOKMARKS_LINKS and matched by isContactTypeNotificationAllowed().
-                // HTML scrapers never provide a user_link field, so we build one here.
-                if (item.userLink == null || item.userLink.isEmpty()) {
-                    item.userLink = "/rest/users/" + item.otherUserId;
+        // A card often has multiple gotoprofile links (e.g., an avatar <img> wrapper with empty
+        // text followed by the actual username link), so pick the first non-empty text.
+        Elements onclickLinks = card.select("a[onclick*=gotoprofile]");
+        for (Element onclickLink : onclickLinks) {
+            if (item.otherUserId == null || item.otherUserId.isEmpty()) {
+                String onclick = onclickLink.attr("onclick");
+                Matcher m = Pattern.compile("gotoprofile\\((\\d+)").matcher(onclick);
+                if (m.find()) {
+                    item.otherUserId = m.group(1);
+                    // Synthesize a canonical REST user link so this item can be stored in
+                    // CACHED_BOOKMARKS_LINKS and matched by isContactTypeNotificationAllowed().
+                    // HTML scrapers never provide a user_link field, so we build one here.
+                    if (item.userLink == null || item.userLink.isEmpty()) {
+                        item.userLink = "/rest/users/" + item.otherUserId;
+                    }
                 }
             }
-            item.name = onclickLink.text().trim();
+            String linkText = onclickLink.text().trim();
+            if (!linkText.isEmpty() && (item.name == null || item.name.isEmpty())) {
+                item.name = linkText;
+            }
+        }
+        if (item.name == null || item.name.isEmpty()) {
+            Element nameFallback = card.selectFirst("a.m_mbrprof, a.mbrprof, .username, .pseudo, a[href*=/memberProfile/]");
+            if (nameFallback != null) {
+                String text = nameFallback.text().trim();
+                if (!text.isEmpty()) {
+                    item.name = text;
+                }
+            }
         }
 
         // 2. Extract Distance

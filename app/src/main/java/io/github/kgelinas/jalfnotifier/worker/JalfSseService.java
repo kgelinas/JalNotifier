@@ -239,6 +239,7 @@ public class JalfSseService extends Service {
 
                 // Broadcast so foreground activities can refresh their UI
                 Intent broadcast = new Intent("io.github.kgelinas.jalfnotifier.SSE_EVENT");
+                broadcast.setPackage(getPackageName());
                 broadcast.putExtra("type", actualType);
                 broadcast.putExtra("data", data);
                 sendBroadcast(broadcast);
@@ -255,14 +256,18 @@ public class JalfSseService extends Service {
                     String userLink = source != null ? source.optString("user_link", "") : "";
                     String convLink = json.optString("conversation_link", "");
 
-                    if (!userLink.isEmpty()) {
+                    AppPrefs prefs = AppPrefs.getInstance(getApplicationContext());
+                    String myUserId = prefs.getString(ApiConstants.KEY_USER_ID, "");
+                    String sourceUserId = StringUtils.extractUserIdFromLink(userLink);
+                    boolean isFromSelf = !myUserId.isEmpty() && myUserId.equals(sourceUserId);
+
+                    if (!userLink.isEmpty() && !isFromSelf) {
                         JalfNotificationTask task = new JalfNotificationTask(getApplicationContext());
                         task.checkAndSendAutoMessage(userLink);
                     }
 
-                    AppPrefs prefs = AppPrefs.getInstance(getApplicationContext());
-
                     if ("convo_typing".equals(type) && !convLink.isEmpty()) {
+                        if (isFromSelf) return;
                         long now = System.currentTimeMillis();
                         Long lastNotif = typingSnoozeMap.get(convLink);
                         if (lastNotif != null && (now - lastNotif) < TYPING_SNOOZE_DURATION) return;

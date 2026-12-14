@@ -2395,13 +2395,30 @@ public class ProfileFragment extends Fragment {
             Element zoomImgEl = pub.selectFirst(".action .media img[onclick*=zoomPic], .media img[onclick*=zoomPic]");
             Element imgEl = zoomImgEl != null ? zoomImgEl : pub.selectFirst(".action .media img, .media img");
             if (imgEl != null) {
-                item.secondaryImageUrl = imgEl.hasAttr("data-src") ? imgEl.attr("data-src")
-                        : imgEl.attr("src");
+                String dataSrc = imgEl.attr("data-src").trim();
+                String src = imgEl.attr("src").trim();
+                item.secondaryImageUrl = !dataSrc.isEmpty() ? dataSrc : src;
+
+                // Try extracting picId from img onclick, ancestor onclick, or data-picid
                 String onclick = imgEl.attr("onclick");
+                if (onclick == null || !onclick.contains("zoomPic")) {
+                    Element zoomHolder = pub.selectFirst(".action .media [onclick*=zoomPic], .media [onclick*=zoomPic]");
+                    if (zoomHolder != null) {
+                        onclick = zoomHolder.attr("onclick");
+                    }
+                }
                 if (onclick != null && onclick.contains("zoomPic")) {
-                    java.util.regex.Matcher picMatcher = java.util.regex.Pattern.compile("zoomPic\\s*\\([^,]+,\\s*([0-9]+)\\s*\\)").matcher(onclick);
+                    java.util.regex.Matcher picMatcher = java.util.regex.Pattern
+                            .compile("zoomPic\\s*\\((?:[^,]+,\\s*)?['\"]?([0-9]+)['\"]?\\s*\\)")
+                            .matcher(onclick);
                     if (picMatcher.find()) {
                         item.picId = picMatcher.group(1);
+                    }
+                }
+                if (item.picId == null || item.picId.isEmpty()) {
+                    String dataPicId = imgEl.attr("data-picid").trim();
+                    if (!dataPicId.isEmpty()) {
+                        item.picId = dataPicId;
                     }
                 }
             }
@@ -2410,12 +2427,30 @@ public class ProfileFragment extends Fragment {
             if (likeHrefEl != null) {
                 String href = likeHrefEl.attr("href");
                 item.isLiked = href != null && href.contains("'del'");
+                if (item.picId == null || item.picId.isEmpty()) {
+                    String idAttr = likeHrefEl.attr("id");
+                    if (idAttr != null && idAttr.startsWith("likeHref_")) {
+                        String extracted = idAttr.substring("likeHref_".length()).trim();
+                        if (!extracted.isEmpty()) {
+                            item.picId = extracted;
+                        }
+                    }
+                }
             }
 
             Element realHrefEl = pub.selectFirst("a[id^=realHref_]");
             if (realHrefEl != null) {
                 String href = realHrefEl.attr("href");
                 item.isRealized = href != null && href.contains("'del-fntsm'");
+                if (item.picId == null || item.picId.isEmpty()) {
+                    String idAttr = realHrefEl.attr("id");
+                    if (idAttr != null && idAttr.startsWith("realHref_")) {
+                        String extracted = idAttr.substring("realHref_".length()).trim();
+                        if (!extracted.isEmpty()) {
+                            item.picId = extracted;
+                        }
+                    }
+                }
             }
 
             Element videoEl = pub.selectFirst("video");
@@ -2453,8 +2488,7 @@ public class ProfileFragment extends Fragment {
             return;
         if (item.videoUrl != null && !item.videoUrl.isEmpty()) {
             playVideo(item.videoUrl);
-        } else if (item.picId != null && !item.picId.isEmpty()
-                && item.secondaryImageUrl != null && !item.secondaryImageUrl.isEmpty()) {
+        } else if (item.secondaryImageUrl != null && !item.secondaryImageUrl.isEmpty()) {
             String fullUrl = item.secondaryImageUrl.startsWith("/")
                     ? ApiConstants.BASE_URL + item.secondaryImageUrl
                     : item.secondaryImageUrl;
@@ -2463,16 +2497,18 @@ public class ProfileFragment extends Fragment {
             urls.add(fullUrl);
             ArrayList<Integer> ranks = new ArrayList<>();
             ranks.add(item.nsfwRank);
-            ArrayList<String> picIds = new ArrayList<>();
-            picIds.add(item.picId);
-            boolean[] likes = new boolean[] { item.isLiked };
-            boolean[] realizes = new boolean[] { item.isRealized };
 
             intent.putStringArrayListExtra("imageUrlList", urls);
             intent.putIntegerArrayListExtra("imageRanks", ranks);
-            intent.putStringArrayListExtra("picIds", picIds);
-            intent.putExtra("likes", likes);
-            intent.putExtra("realizes", realizes);
+            if (item.picId != null && !item.picId.isEmpty()) {
+                ArrayList<String> picIds = new ArrayList<>();
+                picIds.add(item.picId);
+                boolean[] likes = new boolean[] { item.isLiked };
+                boolean[] realizes = new boolean[] { item.isRealized };
+                intent.putStringArrayListExtra("picIds", picIds);
+                intent.putExtra("likes", likes);
+                intent.putExtra("realizes", realizes);
+            }
             intent.putExtra("initialPosition", 0);
             startActivity(intent);
         }

@@ -68,6 +68,15 @@
     <string name="filter_chats_status_unread">Status: Unread</string>
     <string name="filter_chats_status_received">Status: Received</string>
     <string name="filter_chats_status_delivered">Status: Delivered</string>
+    <string name="filter_chats_last_login_title">Filter by last login</string>
+    <string name="filter_chats_last_login_all">Last login: All</string>
+    <string name="filter_chats_last_login_day">Last login: &lt; 1 day</string>
+    <string name="filter_chats_last_login_week">Last login: &lt; 1 week</string>
+    <string name="filter_chats_last_login_month">Last login: &lt; 1 month</string>
+    <string name="filter_chats_last_login_opt_all">All</string>
+    <string name="filter_chats_last_login_opt_day">Less than a day</string>
+    <string name="filter_chats_last_login_opt_week">Less than a week</string>
+    <string name="filter_chats_last_login_opt_month">Less than a month</string>
     <string name="profile_last_status">Last Status</string>
     <string name="convo_other_suspended">This account is temporarily suspended</string>
     <string name="settings_blur_nsfw">Blur NSFW Photos</string>

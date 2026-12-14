@@ -68,6 +68,15 @@
     <string name="filter_chats_status_unread">Status: Non lus</string>
     <string name="filter_chats_status_received">Status: Reçus</string>
     <string name="filter_chats_status_delivered">Status: Délivrés</string>
+    <string name="filter_chats_last_login_title">Filtrer par dernière connexion</string>
+    <string name="filter_chats_last_login_all">Connexion: Tous</string>
+    <string name="filter_chats_last_login_day">Connexion: &lt; 1 jour</string>
+    <string name="filter_chats_last_login_week">Connexion: &lt; 1 sem.</string>
+    <string name="filter_chats_last_login_month">Connexion: &lt; 1 mois</string>
+    <string name="filter_chats_last_login_opt_all">Tous</string>
+    <string name="filter_chats_last_login_opt_day">Moins d\'un jour</string>
+    <string name="filter_chats_last_login_opt_week">Moins d\'une semaine</string>
+    <string name="filter_chats_last_login_opt_month">Moins d\'un mois</string>
     <string name="profile_last_status">Dernier statut</string>
     <string name="convo_other_suspended">Ce compte est temporairement suspendu</string>
     <string name="settings_blur_nsfw">Flouter les photos NSFW</string>

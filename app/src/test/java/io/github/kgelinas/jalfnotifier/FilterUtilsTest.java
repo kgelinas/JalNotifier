@@ -252,4 +252,78 @@ public class FilterUtilsTest {
         assertEquals(1, result.size());
         assertSame(unchecked, result.get(0));
     }
+
+    // ==============================================================
+    // matchesLastLoginFilter & parseLastConnectionToTimestamp
+    // ==============================================================
+
+    @Test
+    public void testMatchesLastLoginFilter_OnlineAlwaysMatches() {
+        long now = 1_700_000_000_000L;
+        assertTrue(FilterUtils.matchesLastLoginFilter("", true, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("need_vip", true, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter(null, true, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter(null, true, FilterUtils.FILTER_LAST_LOGIN_MONTH, now));
+    }
+
+    @Test
+    public void testMatchesLastLoginFilter_DayBucket() {
+        long now = 1_700_000_000_000L;
+        assertTrue(FilterUtils.matchesLastLoginFilter("ce soir", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("cet après-midi", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("ce matin", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("hier soir", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("Il y a 5 heures", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("hier après-midi", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("Il y a 3 jours", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("need_vip", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("", false, FilterUtils.FILTER_LAST_LOGIN_DAY, now));
+    }
+
+    @Test
+    public void testMatchesLastLoginFilter_WeekBucket() {
+        long now = 1_700_000_000_000L;
+        assertTrue(FilterUtils.matchesLastLoginFilter("ce matin", false, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("hier matin", false, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("Il y a 3 jours", false, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("Il y a une semaine", false, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("Il y a 2 semaines", false, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("Il y a un mois", false, FilterUtils.FILTER_LAST_LOGIN_WEEK, now));
+    }
+
+    @Test
+    public void testMatchesLastLoginFilter_MonthBucket() {
+        long now = 1_700_000_000_000L;
+        assertTrue(FilterUtils.matchesLastLoginFilter("Il y a 2 semaines", false, FilterUtils.FILTER_LAST_LOGIN_MONTH, now));
+        assertTrue(FilterUtils.matchesLastLoginFilter("Il y a un mois", false, FilterUtils.FILTER_LAST_LOGIN_MONTH, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("Il y a plus d'un mois", false, FilterUtils.FILTER_LAST_LOGIN_MONTH, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("Il y a 2 mois", false, FilterUtils.FILTER_LAST_LOGIN_MONTH, now));
+        assertFalse(FilterUtils.matchesLastLoginFilter("Il y a un an", false, FilterUtils.FILTER_LAST_LOGIN_MONTH, now));
+    }
+
+    @Test
+    public void testFilterChats_LastLoginFilter() {
+        long now = 1_700_000_000_000L;
+        ChatAdapter.ChatItem online = makeChat(true, false, "", "", "");
+        ChatAdapter.ChatItem today = makeChat(false, false, "", "", "");
+        today.lastConnection = "cet après-midi";
+        ChatAdapter.ChatItem lastWeek = makeChat(false, false, "", "", "");
+        lastWeek.lastConnection = "Il y a 5 jours";
+        ChatAdapter.ChatItem oldUser = makeChat(false, false, "", "", "");
+        oldUser.lastConnection = "Il y a 3 mois";
+
+        List<ChatAdapter.ChatItem> all = Arrays.asList(online, today, lastWeek, oldUser);
+
+        List<ChatAdapter.ChatItem> dayList = FilterUtils.filterChats(all, false,
+                FilterUtils.FILTER_STATUS_ALL, FilterUtils.FILTER_LAST_LOGIN_DAY, Collections.emptySet(), now);
+        assertEquals(2, dayList.size());
+
+        List<ChatAdapter.ChatItem> weekList = FilterUtils.filterChats(all, false,
+                FilterUtils.FILTER_STATUS_ALL, FilterUtils.FILTER_LAST_LOGIN_WEEK, Collections.emptySet(), now);
+        assertEquals(3, weekList.size());
+
+        List<ChatAdapter.ChatItem> monthList = FilterUtils.filterChats(all, false,
+                FilterUtils.FILTER_STATUS_ALL, FilterUtils.FILTER_LAST_LOGIN_MONTH, Collections.emptySet(), now);
+        assertEquals(3, monthList.size());
+    }
 }
